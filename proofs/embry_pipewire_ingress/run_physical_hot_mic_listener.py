@@ -255,8 +255,15 @@ class PipeWireCapture:
         log_path: Path,
         on_connect: Callable[[int], None],
         on_disconnect: Callable[[int, int | None], None],
+        capture_sink_monitor: bool = False,
     ) -> None:
         self.source_node = source_node
+        # When the source is a null-sink used as a loopback bus, a plain
+        # `pw-record --target <sink>` is re-routed by the session manager to the
+        # default microphone. stream.capture.sink=true forces the capture stream
+        # onto the sink's monitor ports so the recorder actually receives the
+        # played clone audio instead of the live mic.
+        self.capture_sink_monitor = capture_sink_monitor
         self.recorder = recorder
         self.log_path = log_path
         self.on_connect = on_connect
@@ -287,8 +294,10 @@ class PipeWireCapture:
                 "--raw",
             ]
         else:
-            command = [
-                "pw-record",
+            command = ["pw-record"]
+            if self.capture_sink_monitor:
+                command += ["-P", "stream.capture.sink=true"]
+            command += [
                 "--target",
                 self.source_node,
                 "--rate",
@@ -469,7 +478,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "process_run": process_run_number,
         })
 
-    capture = PipeWireCapture(args.source_node, recorder, run_dir / "pw-record.log", on_connect, on_disconnect)
+    capture = PipeWireCapture(
+        args.source_node,
+        recorder,
+        run_dir / "pw-record.log",
+        on_connect,
+        on_disconnect,
+        capture_sink_monitor=args.input_transport == "pipewire_loopback",
+    )
     capture_ref["capture"] = capture
     attempts_this_run = 0
     accepted_this_run = 0
