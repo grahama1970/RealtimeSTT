@@ -64,6 +64,13 @@ class FasterWhisperEngine(BaseTranscriptionEngine):
             "initial_prompt": self._get_prompt(use_prompt),
             "suppress_tokens": self.config.suppress_tokens,
             "vad_filter": self.config.vad_filter,
+            # Deterministic decoding for independent short voice-assistant turns.
+            # temperature=0 with no sampling fallback avoids confident escalation
+            # on weak audio; condition_on_previous_text=False stops cross-turn
+            # context bleed / repetition loops. Both reduce (do not eliminate)
+            # hallucination on non-speech; the fail-closed audio gate is primary.
+            "temperature": 0.0,
+            "condition_on_previous_text": False,
         }
         if self.config.batch_size > 0:
             kwargs["batch_size"] = self.config.batch_size

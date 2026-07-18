@@ -92,6 +92,31 @@ def write_wav(path: Path, pcm: bytes) -> None:
         handle.writeframes(pcm)
 
 
+def pcm_amplitude(pcm: bytes) -> dict[str, float]:
+    """Return peak/rms/voiced_ms for a mono s16le PCM buffer.
+
+    This is the audio-evidence measurement that fail-closed no-speech
+    rejection is based on: a transcript never establishes that speech
+    existed; the captured PCM must first show measurable amplitude.
+    """
+    import array as _array
+    import math as _math
+
+    samples = _array.array("h")
+    samples.frombytes(pcm[: (len(pcm) // 2) * 2])
+    if not samples:
+        return {"peak": 0.0, "rms": 0.0, "voiced_ms": 0.0, "sample_count": 0}
+    peak = float(max(abs(int(s)) for s in samples))
+    rms = _math.sqrt(sum(int(s) * int(s) for s in samples) / len(samples))
+    voiced_ms = len(samples) / SAMPLE_RATE * 1000.0
+    return {
+        "peak": peak,
+        "rms": round(rms, 2),
+        "voiced_ms": round(voiced_ms, 1),
+        "sample_count": len(samples),
+    }
+
+
 def initial_state(source_node: str, target_cycles: int) -> dict[str, Any]:
     run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
     return {
@@ -372,8 +397,19 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     managed_server = ManagedTurnServer(args.managed_socket) if args.managed_socket else None
     publish_lock = threading.Lock()
 
+    # Immutable transport provenance stamped onto every managed listener event.
+    # room_acoustics_traversed is only true for a genuine microphone/room path;
+    # a pipewire_loopback capture never crosses air, a speaker, or a mic.
+    transport_provenance = {
+        "input_transport": args.input_transport,
+        "pipewire_capture_node_name": args.source_node,
+        "pipewire_playback_node_name": args.playback_node or None,
+        "room_acoustics_traversed": args.input_transport == "physical_air",
+    }
+
     def emit(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         with publish_lock:
+            payload = {**payload, "input_provenance": transport_provenance}
             event = active_publisher["publish"](event_type, payload)
             state["last_event_id"] = event["event_id"]
             with callback_log.open("a", encoding="utf-8") as handle:
@@ -400,6 +436,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         model=args.model,
         realtime_model_type=args.realtime_model,
         language="en",
+        faster_whisper_vad_filter=True,
         device=args.device,
         compute_type=args.compute_type,
         enable_realtime_transcription=True,
@@ -477,6 +514,26 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             command = active_publisher["command"]
             prompt = "say Hey Embry, then your question" if command else "say Hey Embry, then your sentence"
             print(f"READY cycle {cycle_number}/{args.target_cycles}: {prompt}", flush=True)
+            post_wake_pending = command is not None and state.get("pending_wake") is not None
+            if post_wake_pending:
+                # Event-driven wake->query handoff. The wake capture disarmed the
+                # recorder; re-arm the post-wake VAD window and emit an observable
+                # readiness signal. The runner MUST wait for this event before it
+                # plays the query, instead of sleeping a fixed interval and racing
+                # the listener (root cause of QUERY_PLAYED_BEFORE_POST_WAKE_CAPTURE_ARMED).
+                query_arm = prepare_managed_recorder_turn(recorder)
+                pending_wake_signal = state.get("pending_wake") or {}
+                emit("listener.query_capture_armed", {
+                    "campaign_id": command["campaign_id"],
+                    "case_id": command["case_id"],
+                    "attempt_id": command["attempt_id"],
+                    "source_authority_id": command["source_authority_id"],
+                    "process_run": process_run_number,
+                    "recorder_arm": query_arm,
+                    "wake_event_id": pending_wake_signal.get("event_id"),
+                    "armed_at": utc_now(),
+                })
+                print("QUERY CAPTURE ARMED; awaiting post-wake speech", flush=True)
             if command is not None:
                 text, recorder_lifecycle = managed_recorder_text(recorder)
             else:
@@ -543,6 +600,48 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 print(f"REJECTED wake={wake_detected} text={text!r}; repeat", flush=True)
                 continue
 
+            # Fail-closed no-speech rejection. A post-wake capture whose measured
+            # amplitude is below the floor never contained detected speech; a
+            # plausible Whisper sentence from that window is a hallucination, not
+            # a spoken query. Refuse to transcribe it: emit capture_timeout and
+            # re-listen (pending_wake is preserved), never a final_transcript.
+            amplitude = pcm_amplitude(pcm)
+            if command is not None and pending_wake and (
+                amplitude["peak"] < args.no_speech_peak_floor
+                or amplitude["rms"] < args.no_speech_rms_floor
+                or amplitude["voiced_ms"] < args.min_voiced_ms
+            ):
+                nospeech_path = segments_dir / f"nospeech-cycle-{cycle_number:02d}.wav"
+                write_wav(nospeech_path, pcm)
+                no_speech = {
+                    "attempt": len(state["completed_cycles"]) + len(state["rejected_attempts"]) + 1,
+                    "reason": "no_speech_below_floor",
+                    "amplitude": amplitude,
+                    "peak_floor": args.no_speech_peak_floor,
+                    "rms_floor": args.no_speech_rms_floor,
+                    "min_voiced_ms": args.min_voiced_ms,
+                    "suppressed_hallucination_text": text,
+                    "normalized_text": normalized,
+                    "audio_path": str(nospeech_path),
+                    "audio_sha256": sha256_file(nospeech_path),
+                    "audio_bytes": len(pcm),
+                    "process_run": process_run_number,
+                    "recorder_lifecycle": recorder_lifecycle,
+                    "managed_turn": {
+                        key: command[key]
+                        for key in ("campaign_id", "case_id", "attempt_id", "session_id", "turn_id", "source_authority_id")
+                    },
+                }
+                state["rejected_attempts"].append(no_speech)
+                emit("listener.capture_timeout", no_speech)
+                print(
+                    f"NO_SPEECH suppressed hallucination text={text!r} "
+                    f"peak={amplitude['peak']} rms={amplitude['rms']}; re-listening",
+                    flush=True,
+                )
+                save_state(state_path, state)
+                continue
+
             segment_path = segments_dir / f"cycle-{cycle_number:02d}.wav"
             write_wav(segment_path, pcm)
             cycle = {
@@ -562,6 +661,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "audio_sha256": sha256_file(segment_path),
                 "audio_bytes": len(pcm),
                 "duration_ms": int(len(pcm) / (SAMPLE_RATE * SAMPLE_WIDTH) * 1000),
+                "amplitude": amplitude,
                 "process_run": process_run_number,
                 "accepted_at": utc_now(),
                 "recorder_lifecycle": recorder_lifecycle,
@@ -673,6 +773,15 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "used_browser_mic": False,
         "session_id": state["session_id"],
         "source_node": args.source_node,
+        "input_transport": args.input_transport,
+        "pipewire_capture_node_name": args.source_node,
+        "pipewire_playback_node_name": args.playback_node or None,
+        "room_acoustics_traversed": args.input_transport == "physical_air",
+        "no_speech_gate": {
+            "peak_floor": args.no_speech_peak_floor,
+            "rms_floor": args.no_speech_rms_floor,
+            "min_voiced_ms": args.min_voiced_ms,
+        },
         "target_cycles": args.target_cycles,
         "completed_cycle_count": len(completed),
         "completed_cycles": completed,
@@ -716,6 +825,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--compute-type", default="float16")
     parser.add_argument("--pre-recording-buffer-duration", type=float, default=3.0)
+    # Transport provenance (immutable) — recorded on every managed listener event.
+    parser.add_argument(
+        "--input-transport",
+        default="physical_air",
+        choices=["physical_air", "pipewire_loopback"],
+        help="Transport the capture source represents. physical_air = real "
+        "microphone/room path; pipewire_loopback = named virtual sink monitor.",
+    )
+    parser.add_argument(
+        "--playback-node",
+        default="",
+        help="PipeWire node the runner plays clone audio into (loopback bus).",
+    )
+    # Fail-closed no-speech gate: a post-wake query capture whose peak amplitude
+    # is below this floor is treated as no_speech / capture_timeout and is never
+    # transcribed. The observed hallucinated failure capture measured peak=446
+    # (1.4% FS); genuine clone/query captures measure peak>3900 (>12% FS).
+    parser.add_argument("--no-speech-peak-floor", type=int, default=900)
+    parser.add_argument("--no-speech-rms-floor", type=float, default=80.0)
+    parser.add_argument("--min-voiced-ms", type=int, default=250)
     return parser
 
 
