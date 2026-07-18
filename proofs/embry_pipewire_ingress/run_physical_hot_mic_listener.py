@@ -84,15 +84,15 @@ def event_service_origin(value: str) -> str:
     return value.rstrip("/").removesuffix("/v1/listener/events")
 
 
-def write_wav(path: Path, pcm: bytes) -> None:
+def write_wav(path: Path, pcm: bytes, rate: int = SAMPLE_RATE) -> None:
     with wave.open(str(path), "wb") as handle:
         handle.setnchannels(CHANNELS)
         handle.setsampwidth(SAMPLE_WIDTH)
-        handle.setframerate(SAMPLE_RATE)
+        handle.setframerate(rate)
         handle.writeframes(pcm)
 
 
-def pcm_amplitude(pcm: bytes) -> dict[str, float]:
+def pcm_amplitude(pcm: bytes, rate: int = SAMPLE_RATE) -> dict[str, float]:
     """Return peak/rms/voiced_ms for a mono s16le PCM buffer.
 
     This is the audio-evidence measurement that fail-closed no-speech
@@ -108,7 +108,7 @@ def pcm_amplitude(pcm: bytes) -> dict[str, float]:
         return {"peak": 0.0, "rms": 0.0, "voiced_ms": 0.0, "sample_count": 0}
     peak = float(max(abs(int(s)) for s in samples))
     rms = _math.sqrt(sum(int(s) * int(s) for s in samples) / len(samples))
-    voiced_ms = len(samples) / SAMPLE_RATE * 1000.0
+    voiced_ms = len(samples) / rate * 1000.0
     return {
         "peak": peak,
         "rms": round(rms, 2),
@@ -256,6 +256,7 @@ class PipeWireCapture:
         on_connect: Callable[[int], None],
         on_disconnect: Callable[[int, int | None], None],
         capture_sink_monitor: bool = False,
+        capture_rate: int = SAMPLE_RATE,
     ) -> None:
         self.source_node = source_node
         # When the source is a null-sink used as a loopback bus, a plain
@@ -264,6 +265,11 @@ class PipeWireCapture:
         # onto the sink's monitor ports so the recorder actually receives the
         # played clone audio instead of the live mic.
         self.capture_sink_monitor = capture_sink_monitor
+        # Rate pw-record captures at. A null-sink monitor free-runs at 48 kHz;
+        # asking pw-record to down-convert it to 16 kHz drops samples and
+        # time-compresses speech (garbled ASR). Capture at the monitor's native
+        # rate and let RealtimeSTT resample cleanly (scipy) via feed_audio.
+        self.capture_rate = capture_rate
         self.recorder = recorder
         self.log_path = log_path
         self.on_connect = on_connect
@@ -301,7 +307,7 @@ class PipeWireCapture:
                 "--target",
                 self.source_node,
                 "--rate",
-                str(SAMPLE_RATE),
+                str(self.capture_rate),
                 "--channels",
                 str(CHANNELS),
                 "--format",
@@ -332,7 +338,7 @@ class PipeWireCapture:
             if self.recording.is_set():
                 with self.segment_lock:
                     self.segment_chunks.append(chunk)
-            self.recorder.feed_audio(chunk, original_sample_rate=SAMPLE_RATE)
+            self.recorder.feed_audio(chunk, original_sample_rate=self.capture_rate)
         returncode = self.process.poll() if self.process else None
         if self.process is not None:
             self.on_disconnect(self.process.pid, returncode)
@@ -478,13 +484,18 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             "process_run": process_run_number,
         })
 
+    is_loopback = args.input_transport == "pipewire_loopback"
+    # A null-sink monitor free-runs at 48 kHz; capture at that native rate to
+    # avoid pw-record's lossy down-conversion, and let RealtimeSTT resample.
+    capture_rate = 48000 if is_loopback else SAMPLE_RATE
     capture = PipeWireCapture(
         args.source_node,
         recorder,
         run_dir / "pw-record.log",
         on_connect,
         on_disconnect,
-        capture_sink_monitor=args.input_transport == "pipewire_loopback",
+        capture_sink_monitor=is_loopback,
+        capture_rate=capture_rate,
     )
     capture_ref["capture"] = capture
     attempts_this_run = 0
@@ -574,7 +585,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if wake_detected and not request_text and pcm:
                 wake_number = len(state["completed_cycles"]) + 1
                 wake_path = segments_dir / f"wake-{wake_number:02d}.wav"
-                write_wav(wake_path, pcm)
+                write_wav(wake_path, pcm, capture_rate)
                 wake_event = {
                     "wake_for_cycle": wake_number,
                     "text": text,
@@ -621,14 +632,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             # plausible Whisper sentence from that window is a hallucination, not
             # a spoken query. Refuse to transcribe it: emit capture_timeout and
             # re-listen (pending_wake is preserved), never a final_transcript.
-            amplitude = pcm_amplitude(pcm)
+            amplitude = pcm_amplitude(pcm, capture_rate)
             if command is not None and pending_wake and (
                 amplitude["peak"] < args.no_speech_peak_floor
                 or amplitude["rms"] < args.no_speech_rms_floor
                 or amplitude["voiced_ms"] < args.min_voiced_ms
             ):
                 nospeech_path = segments_dir / f"nospeech-cycle-{cycle_number:02d}.wav"
-                write_wav(nospeech_path, pcm)
+                write_wav(nospeech_path, pcm, capture_rate)
                 no_speech = {
                     "attempt": len(state["completed_cycles"]) + len(state["rejected_attempts"]) + 1,
                     "reason": "no_speech_below_floor",
@@ -659,7 +670,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 continue
 
             segment_path = segments_dir / f"cycle-{cycle_number:02d}.wav"
-            write_wav(segment_path, pcm)
+            write_wav(segment_path, pcm, capture_rate)
             cycle = {
                 "cycle": cycle_number,
                 "text": text,
@@ -676,7 +687,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "audio_path": str(segment_path),
                 "audio_sha256": sha256_file(segment_path),
                 "audio_bytes": len(pcm),
-                "duration_ms": int(len(pcm) / (SAMPLE_RATE * SAMPLE_WIDTH) * 1000),
+                "duration_ms": int(len(pcm) / (capture_rate * SAMPLE_WIDTH) * 1000),
                 "amplitude": amplitude,
                 "process_run": process_run_number,
                 "accepted_at": utc_now(),
