@@ -27,6 +27,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 import httpx
+import numpy as np
+from scipy.signal import resample_poly
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -328,17 +330,40 @@ class PipeWireCapture:
             raise RuntimeError(f"audio_capture_start_failed:{self.log_path}")
         self.on_connect(self.process.pid)
 
+    def _resample_to_16k(self, chunk: bytes) -> bytes:
+        """Down-convert a native-rate mono s16 chunk to 16 kHz.
+
+        RealtimeSTT.feed_audio only resamples numpy arrays (raw bytes are
+        buffered as-is), and pw-record's own --rate down-conversion drops
+        samples on a free-running null-sink monitor. So we resample here with a
+        polyphase FIR (resample_poly), which stays clean even per small chunk
+        (FFT-based resample introduces per-chunk edge artifacts). 48000/16000
+        is an exact 3:1 decimation.
+        """
+        samples = np.frombuffer(chunk, dtype=np.int16)
+        if samples.size == 0:
+            return b""
+        up, down = SAMPLE_RATE, self.capture_rate
+        resampled = resample_poly(samples.astype(np.float64), up, down)
+        return np.clip(np.round(resampled), -32768, 32767).astype(np.int16).tobytes()
+
     def _feed_loop(self) -> None:
         assert self.process is not None and self.process.stdout is not None
+        needs_resample = self.capture_rate != SAMPLE_RATE
         while not self.stop_requested.is_set():
             chunk = self.process.stdout.read(CHUNK_BYTES)
             if not chunk:
                 break
+            if needs_resample:
+                chunk = self._resample_to_16k(chunk)
+                if not chunk:
+                    continue
             self.total_bytes += len(chunk)
             if self.recording.is_set():
                 with self.segment_lock:
                     self.segment_chunks.append(chunk)
-            self.recorder.feed_audio(chunk, original_sample_rate=self.capture_rate)
+            # Chunk is now 16 kHz mono s16 regardless of capture rate.
+            self.recorder.feed_audio(chunk, original_sample_rate=SAMPLE_RATE)
         returncode = self.process.poll() if self.process else None
         if self.process is not None:
             self.on_disconnect(self.process.pid, returncode)
@@ -585,7 +610,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             if wake_detected and not request_text and pcm:
                 wake_number = len(state["completed_cycles"]) + 1
                 wake_path = segments_dir / f"wake-{wake_number:02d}.wav"
-                write_wav(wake_path, pcm, capture_rate)
+                write_wav(wake_path, pcm)
                 wake_event = {
                     "wake_for_cycle": wake_number,
                     "text": text,
@@ -632,14 +657,14 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             # plausible Whisper sentence from that window is a hallucination, not
             # a spoken query. Refuse to transcribe it: emit capture_timeout and
             # re-listen (pending_wake is preserved), never a final_transcript.
-            amplitude = pcm_amplitude(pcm, capture_rate)
+            amplitude = pcm_amplitude(pcm)
             if command is not None and pending_wake and (
                 amplitude["peak"] < args.no_speech_peak_floor
                 or amplitude["rms"] < args.no_speech_rms_floor
                 or amplitude["voiced_ms"] < args.min_voiced_ms
             ):
                 nospeech_path = segments_dir / f"nospeech-cycle-{cycle_number:02d}.wav"
-                write_wav(nospeech_path, pcm, capture_rate)
+                write_wav(nospeech_path, pcm)
                 no_speech = {
                     "attempt": len(state["completed_cycles"]) + len(state["rejected_attempts"]) + 1,
                     "reason": "no_speech_below_floor",
@@ -670,7 +695,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 continue
 
             segment_path = segments_dir / f"cycle-{cycle_number:02d}.wav"
-            write_wav(segment_path, pcm, capture_rate)
+            write_wav(segment_path, pcm)
             cycle = {
                 "cycle": cycle_number,
                 "text": text,
@@ -687,7 +712,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                 "audio_path": str(segment_path),
                 "audio_sha256": sha256_file(segment_path),
                 "audio_bytes": len(pcm),
-                "duration_ms": int(len(pcm) / (capture_rate * SAMPLE_WIDTH) * 1000),
+                "duration_ms": int(len(pcm) / (SAMPLE_RATE * SAMPLE_WIDTH) * 1000),
                 "amplitude": amplitude,
                 "process_run": process_run_number,
                 "accepted_at": utc_now(),
