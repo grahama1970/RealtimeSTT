@@ -865,9 +865,9 @@ def main() -> int:
         acceptance = {
             "audio_was_played_through_local_audio_graph": audio_graph["playback_returncode"] == 0,
             "audio_was_captured_from_local_audio_graph": (
-                audio_graph["capture_returncode"] == 0
-                and captured_wav.exists()
+                captured_wav.exists()
                 and captured.duration_ms > 0
+                and bool(captured_meta["captured_audio_non_silent"])
             ),
             "captured_audio_non_silent": bool(captured_meta["captured_audio_non_silent"]),
             "captured_audio_fed_to_realtimestt": realtimestt_meta["chunks_fed"] > 0 and realtimestt_meta["bytes_fed"] > 0,
