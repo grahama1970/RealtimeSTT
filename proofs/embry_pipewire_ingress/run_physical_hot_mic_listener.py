@@ -49,6 +49,9 @@ CHUNK_BYTES = 3200
 SCHEMA = "realtimestt.physical_hot_mic_listener_receipt.v1"
 STATE_SCHEMA = "realtimestt.physical_hot_mic_listener_state.v1"
 WAKE_NAME_ALIASES = {"embry", "emory", "embring", "henry"}
+WAKE_INITIALISM_ALIASES = {
+    ("k", "m", "b"),
+}
 
 
 def utc_now() -> str:
@@ -69,6 +72,15 @@ def normalize_text(value: str) -> str:
 
 def wake_phrase_match(value: str) -> dict[str, Any]:
     tokens = normalize_text(value).split()
+    for alias in WAKE_INITIALISM_ALIASES:
+        if tokens[: len(alias)] == list(alias):
+            return {
+                "detected": True,
+                "tokens": tokens,
+                "similarity": 1.0,
+                "matched_phrase": " ".join(tokens[: len(alias)]),
+                "request_tokens": tokens[len(alias) :],
+            }
     if len(tokens) < 2 or tokens[0] not in {"hey", "hay"}:
         return {"detected": False, "tokens": tokens, "similarity": 0.0, "request_tokens": []}
     similarity = SequenceMatcher(None, tokens[1], "embry").ratio()

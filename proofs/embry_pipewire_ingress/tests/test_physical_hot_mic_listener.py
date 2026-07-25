@@ -30,6 +30,7 @@ SPEC.loader.exec_module(MODULE)
         ("Hey Emory, listen carefully", True, "listen carefully"),
         ("Hey Embring, test cycle three", True, "test cycle three"),
         ("Hey Henry.", True, ""),
+        ("K.M.B. What is the capital of France?", True, "what is the capital of france"),
         ("Hey entry, test cycle three", False, ""),
         ("Embry tell me what you heard", False, ""),
         ("background conversation", False, ""),
