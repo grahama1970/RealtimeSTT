@@ -1,0 +1,57 @@
+{
+  "version": 2,
+  "skill": "RealtimeSTT",
+  "trials": 2,
+  "eval_tier": "standard",
+  "proof_scope": "Guards the RealtimeSTT-on-CPU regression (2026-08-19): the GPU docker image must actually be able to use the GPU, and the Dockerfile gpu stage must keep pinning a torch build that matches the installed CUDA driver (12.8). A cu13x torch build reports the driver as too old, torch.cuda goes unavailable, and RealtimeSTT/faster-whisper silently fall back to CPU at ~786%.",
+  "claims": {
+    "proves": "the built live-evidence-realtimestt-gpu image reports torch cuda_build 12.x, torch.cuda.is_available(), and ctranslate2 CUDA devices >= 1; and the Dockerfile gpu-stage pin guard passes for the real Dockerfile and REJECTS a cu13x regression",
+    "does_not_prove": "runtime VRAM headroom (a full GPU can still OOM the STT into a CPU fallback -- that is operational, not a build regression)"
+  },
+  "cases": [
+    {
+      "name": "container-is-gpu-capable",
+      "type": "positive",
+      "required": true,
+      "real_world": true,
+      "description": "Run the GPU-readiness check INSIDE the built container with --gpus all: torch CUDA build is 12.x, cuda available, ctranslate2 sees a CUDA device.",
+      "command": [
+        "bash",
+        "-c",
+        "set -uo pipefail; SCRIPTS=\"$(cd .. && pwd)/scripts\"; docker run --rm --gpus all -v \"$SCRIPTS\":/check:ro --entrypoint python3 live-evidence-realtimestt-gpu:local /check/gpu_ready_check.py"
+      ],
+      "timeout_seconds": 180,
+      "blocked_when_stdout_contains": ["Unable to find image", "could not select device driver"],
+      "expected": {
+        "exit_code": 0,
+        "stdout_contains": ["GPU-READY", "cuda_available=True"]
+      }
+    },
+    {
+      "name": "dockerfile-gpu-stage-pins-cu12x",
+      "type": "positive",
+      "required": true,
+      "description": "The real Dockerfile gpu stage pins a +cu12x torch on nvidia/cuda:12.x (matches the driver).",
+      "command": ["bash", "-c", "python3 ../scripts/dockerfile_gpu_pin_check.py ../Dockerfile"],
+      "expected": {
+        "exit_code": 0,
+        "stdout_contains": ["DOCKERFILE-PIN-OK"]
+      }
+    },
+    {
+      "name": "pin-guard-rejects-cu13x-regression",
+      "type": "negative",
+      "required": true,
+      "description": "A Dockerfile whose gpu stage bumps torch to a cu13x build (the exact regression) must be rejected by the pin guard, so it cannot ship.",
+      "command": [
+        "bash",
+        "-c",
+        "set -uo pipefail; BAD=\"$(mktemp)\"; printf 'FROM nvidia/cuda:13.0.0-cudnn-runtime-ubuntu24.04 as gpu\\nRUN pip3 install torch==2.9.0+cu130 --index-url https://download.pytorch.org/whl/cu130\\nFROM ubuntu:24.04 as cpu\\n' > \"$BAD\"; python3 ../scripts/dockerfile_gpu_pin_check.py \"$BAD\""
+      ],
+      "expected": {
+        "exit_code": 1,
+        "stderr_contains": ["DOCKERFILE-PIN-BAD", "cu13x"]
+      }
+    }
+  ]
+}
