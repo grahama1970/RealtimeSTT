@@ -1,0 +1,54 @@
+{
+  "version": 2,
+  "skill": "RealtimeSTT",
+  "trials": 2,
+  "eval_tier": "standard",
+  "proof_scope": "Runtime GPU-headroom guard for the RealtimeSTT-on-CPU OOM-fallback: the full recorder must initialize on cuda (not silently drop to CPU), and there must be enough free VRAM for it. Complements the build-time gpu_regression eval (container is GPU-capable) with the operational check (it actually lands on the GPU now).",
+  "claims": {
+    "proves": "the full RealtimeSTT recorder (faster-whisper + realtime model + VAD) initializes on cuda in the container with no CPU fallback, there is free-VRAM headroom above the recorder's ~360MB footprint, and the headroom guard fails closed when VRAM is starved",
+    "does_not_prove": "which specific process should be freed when VRAM is low, or long-running stability under load"
+  },
+  "cases": [
+    {
+      "name": "full-recorder-loads-on-gpu",
+      "type": "positive",
+      "required": true,
+      "real_world": true,
+      "description": "Initialize the full RealtimeSTT recorder on cuda inside the built container; it must not fall back to CPU.",
+      "command": [
+        "bash",
+        "-c",
+        "set -uo pipefail; SCRIPTS=\"$(cd .. && pwd)/scripts\"; docker run --rm --gpus all -v \"$SCRIPTS\":/check:ro --entrypoint python3 live-evidence-realtimestt-gpu:local /check/stt_gpu_load_check.py"
+      ],
+      "timeout_seconds": 220,
+      "blocked_when_stdout_contains": ["Unable to find image", "could not select device driver"],
+      "expected": {
+        "exit_code": 0,
+        "stdout_contains": ["STT-GPU-READY"]
+      }
+    },
+    {
+      "name": "vram-headroom-present",
+      "type": "positive",
+      "required": true,
+      "real_world": true,
+      "description": "There is enough free VRAM for the recorder, and the top consumers are named (not guessed).",
+      "command": ["bash", "-c", "python3 ../scripts/gpu_headroom_check.py"],
+      "expected": {
+        "exit_code": 0,
+        "stdout_contains": ["HEADROOM-OK", "compute_util", "top VRAM consumers"]
+      }
+    },
+    {
+      "name": "headroom-guard-fails-closed-when-starved",
+      "type": "negative",
+      "required": true,
+      "description": "With an impossible floor, the guard must fail closed (HEADROOM-LOW) and name the consumers, proving it catches a starved GPU rather than passing blind.",
+      "command": ["bash", "-c", "STT_MIN_FREE_VRAM_MB=999999 python3 ../scripts/gpu_headroom_check.py"],
+      "expected": {
+        "exit_code": 1,
+        "stderr_contains": ["HEADROOM-LOW"]
+      }
+    }
+  ]
+}
