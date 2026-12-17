@@ -316,3 +316,65 @@ def test_health_and_readiness_have_distinct_http_semantics(monkeypatch: pytest.M
 
     monkeypatch.setattr(module, "runtime", SnapshotRuntime(True))
     assert module.readiness().status_code == 200
+
+
+def test_caller_arm_is_never_a_wake_detection(tmp_path: Path) -> None:
+    runtime, recorders, delivered = start_valid_runtime(tmp_path)
+    event = runtime.arm_turn(listen_seconds=9.0)
+    assert event["type"] == "listener.caller_armed"
+    assert event["payload"]["wake_authority"] == "caller_arm"
+    assert "listener.wake_detected" not in [e["type"] for e in delivered]
+    rec = recorders[0]
+    assert rec.wakeword_detected is True and rec.wake_word_timeout == 9.0
+    runtime.on_recording_start()
+    final = runtime.accept_final_transcript("hello there")
+    assert final["payload"]["wake_authority"] == "caller_arm"
+    assert rec.wake_word_timeout == runtime.config.wake_timeout_seconds
+    with pytest.raises(RuntimeError, match="turn_already_active"):
+        runtime.arm_turn()
+        runtime.arm_turn()
+
+
+def test_end_of_turn_predictor_holds_then_releases() -> None:
+    import time
+    from types import SimpleNamespace
+    import ast, logging
+    src_path = Path(__file__).resolve().parents[1] / "RealtimeSTT" / "core" / "recording.py"
+    tree = ast.parse(src_path.read_text())
+    fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_end_of_turn_confirmed")
+    ns = {"time": time, "logger": logging.getLogger("t")}
+    exec(compile(ast.Module([fn], []), str(src_path), "exec"), ns)
+    _end_of_turn_confirmed = ns["_end_of_turn_confirmed"]
+
+    r = SimpleNamespace(
+        speech_end_silence_start=time.time() - 0.5, frames=[b"x"],
+        end_of_turn_predictor=lambda f: 0.2, end_of_turn_threshold=0.85,
+        end_of_turn_max_silence=3.0,
+    )
+    assert _end_of_turn_confirmed(r) is False  # low score holds the turn open
+    r.end_of_turn_predictor = lambda f: 0.95
+    r._eot_last_check = 0.0
+    assert _end_of_turn_confirmed(r) is True
+    r.end_of_turn_predictor = lambda f: 0.1
+    r._eot_last_check = 0.0
+    r.speech_end_silence_start = time.time() - 3.5
+    assert _end_of_turn_confirmed(r) is True  # max-silence cap releases
+    r.end_of_turn_predictor = lambda f: 1 / 0
+    r.speech_end_silence_start = time.time() - 1
+    r._eot_last_check = 0.0
+    assert _end_of_turn_confirmed(r) is True  # predictor error fails open
+
+
+def test_arm_rejects_bad_input_before_any_state_change(tmp_path: Path) -> None:
+    runtime, recorders, delivered = start_valid_runtime(tmp_path)
+    for bad in ("abc", -1, 0, True, 1e9, float("nan")):
+        with pytest.raises(ValueError, match="listen_seconds_invalid"):
+            runtime.arm_turn(listen_seconds=bad)
+    with pytest.raises(ValueError, match="turn_id_invalid"):
+        runtime.arm_turn(turn_id="  ")
+    assert runtime._active_turn is None
+    assert "listener.caller_armed" not in [e["type"] for e in delivered]
+    assert not getattr(recorders[0], "wakeword_detected", False)
+    runtime.arm_turn(listen_seconds=4)
+    assert runtime.accept_final_transcript("   ") is None
+    assert recorders[0].wake_word_timeout == runtime.config.wake_timeout_seconds

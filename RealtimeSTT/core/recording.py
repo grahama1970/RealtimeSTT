@@ -368,7 +368,8 @@ def run_recording_worker(recorder):
                     # Stop only after the post-speech silence threshold passes.
                     if self.speech_end_silence_start and time.time() - \
                             self.speech_end_silence_start >= \
-                            self.post_speech_silence_duration:
+                            self.post_speech_silence_duration \
+                            and _end_of_turn_confirmed(self):
 
                         if self.on_vad_stop:
                             run_callback(self, self.on_vad_stop)
@@ -463,3 +464,35 @@ def run_recording_worker(recorder):
 
     if self.use_extended_logging:
         logger.debug('Debug: Exiting _recording_worker method')
+
+
+def _end_of_turn_confirmed(recorder):
+    """Ask the optional semantic end-of-turn predictor whether to stop now.
+
+    recorder.end_of_turn_predictor: callable(frames) -> probability the turn is
+    complete, or None (default: the silence timer alone decides, as before).
+    Holds the recording open while the score is below recorder.end_of_turn_threshold,
+    but never longer than recorder.end_of_turn_max_silence seconds of silence.
+    A predictor error fails open to the silence timer.
+    """
+    predictor = getattr(recorder, "end_of_turn_predictor", None)
+    if predictor is None:
+        return True
+    silence = time.time() - recorder.speech_end_silence_start
+    if silence >= getattr(recorder, "end_of_turn_max_silence", 3.0):
+        return True
+    last = getattr(recorder, "_eot_last_check", 0.0)
+    if getattr(recorder, "_eot_silence_mark", None) != recorder.speech_end_silence_start:
+        recorder._eot_silence_mark = recorder.speech_end_silence_start
+        last = 0.0
+    if last and time.time() - last < 0.3:
+        return getattr(recorder, "_eot_last_result", False)
+    try:
+        score = float(predictor(list(recorder.frames)))
+    except Exception:
+        logger.exception("end_of_turn_predictor failed; using silence timer")
+        return True
+    recorder._eot_last_check = time.time()
+    recorder._eot_last_score = score
+    recorder._eot_last_result = score >= getattr(recorder, "end_of_turn_threshold", 0.85)
+    return recorder._eot_last_result

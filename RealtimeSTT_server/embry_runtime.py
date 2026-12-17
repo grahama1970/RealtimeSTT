@@ -23,6 +23,7 @@ from RealtimeSTT_server.event_outbox import EventOutbox
 
 
 WAKE_AUTHORITY = "openwakeword_native_callback"
+CALLER_ARM_AUTHORITY = "caller_arm"
 MODEL_ID_DEFAULT = "hey_embry_v1"
 
 
@@ -84,6 +85,10 @@ class RuntimeConfig:
     runtime_commit: str | None = None
     pcm_bind_timeout_seconds: float = 5.0
     outbox_retry_seconds: float = 1.0
+    smart_turn_model: Path | None = None
+    smart_turn_threshold: float = 0.85
+    smart_turn_max_silence: float = 3.0
+    smart_turn_min_silence: float = 0.4
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -140,6 +145,20 @@ class RuntimeConfig:
             ),
             outbox_retry_seconds=float(
                 os.environ.get("EMBRY_OUTBOX_RETRY_SECONDS", "1.0")
+            ),
+            smart_turn_model=(
+                Path(os.environ["EMBRY_SMART_TURN_MODEL"])
+                if os.environ.get("EMBRY_SMART_TURN_MODEL")
+                else None
+            ),
+            smart_turn_threshold=float(
+                os.environ.get("EMBRY_SMART_TURN_THRESHOLD", "0.85")
+            ),
+            smart_turn_max_silence=float(
+                os.environ.get("EMBRY_SMART_TURN_MAX_SILENCE", "3.0")
+            ),
+            smart_turn_min_silence=float(
+                os.environ.get("EMBRY_SMART_TURN_MIN_SILENCE", "0.4")
             ),
         )
 
@@ -279,6 +298,28 @@ class EmbryRuntime:
             "on_realtime_transcription_update": self.on_partial_transcript,
         }
 
+    def _install_smart_turn(self) -> None:
+        """Attach the semantic end-of-turn predictor; fail open to the silence timer."""
+        if self.config.smart_turn_model is None:
+            self._set_state(smart_turn_loaded=False, smart_turn_error=None)
+            return
+        try:
+            from RealtimeSTT_server.embry_turn import SmartTurnPredictor
+
+            predictor = SmartTurnPredictor(self.config.smart_turn_model)
+        except Exception as exc:
+            self._set_state(
+                smart_turn_loaded=False,
+                smart_turn_error=f"{type(exc).__name__}:{exc}",
+            )
+            return
+        self._recorder.end_of_turn_predictor = predictor
+        self._recorder.end_of_turn_threshold = self.config.smart_turn_threshold
+        self._recorder.end_of_turn_max_silence = self.config.smart_turn_max_silence
+        # Short silence only once the semantic model is attached; otherwise keep the default timer.
+        self._recorder.post_speech_silence_duration = self.config.smart_turn_min_silence
+        self._set_state(smart_turn_loaded=True, smart_turn_error=None)
+
     def start(self) -> None:
         self._set_state(initialization_started=True)
         try:
@@ -316,6 +357,7 @@ class EmbryRuntime:
             )
         self._set_state(wake_model_runtime_key=self.config.wake_model_id)
         self._set_state(recorder_ready=True)
+        self._install_smart_turn()
 
         try:
             self._ingress = self.ingress_factory(
@@ -384,15 +426,48 @@ class EmbryRuntime:
         )
 
     def _run_ingress(self) -> None:
+        # serve_one() raises on any bad frame or feeder reset and tears the socket
+        # down. Record the error (visible in /health) and rebind with backoff so one
+        # feeder failure does not leave the listener deaf until the container restarts.
+        backoff = 0.5
         try:
-            self._ingress.serve_one()
-            if not self._stop_event.is_set():
-                raise RuntimeError("pcm_ingress_stopped")
-        except Exception as exc:
-            if not self._stop_event.is_set():
-                self._capture_background_error("pcm_ingress_failed", exc)
+            while not self._stop_event.is_set():
+                try:
+                    self._ingress.serve_one()
+                    if self._stop_event.is_set():
+                        break
+                    raise RuntimeError("pcm_ingress_stopped")
+                except Exception as exc:
+                    if self._stop_event.is_set():
+                        break
+                    self._capture_background_error("pcm_ingress_failed", exc)
+                    self._set_state(pcm_ingress_ready=False)
+                    self._stop_event.wait(backoff)
+                    backoff = min(backoff * 2, 5.0)
+                    threading.Thread(
+                        target=self._mark_ingress_ready_when_bound,
+                        daemon=True,
+                        name="embry-pcm-ready",
+                    ).start()
         finally:
             self._set_state(pcm_ingress_ready=False)
+
+    def _mark_ingress_ready_when_bound(self) -> None:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not self._stop_event.is_set():
+            if getattr(self._ingress, "bound", False):
+                # Rebound: the failure that tore the socket down is recovered, so it
+                # must stop blocking readiness. Only this category is cleared.
+                with self._state_lock:
+                    recovered = self.state.get("background_error_category") == "pcm_ingress_failed"
+                if recovered:
+                    self._set_state(
+                        background_error_category=None,
+                        background_error_detail=None,
+                    )
+                self._set_state(pcm_ingress_ready=True)
+                return
+            time.sleep(0.05)
 
     def _run_transcriber(self) -> None:
         try:
@@ -516,9 +591,14 @@ class EmbryRuntime:
     def on_wakeword_detection_start(self) -> None:
         self._set_state(wake_detection_started=True)
 
+    def _restore_wake_timeout(self) -> None:
+        if self._recorder is not None:
+            self._recorder.wake_word_timeout = self.config.wake_timeout_seconds
+
     def on_wakeword_timeout(self) -> None:
         with self._turn_lock:
             self._active_turn = None
+            self._restore_wake_timeout()
             self._set_state(last_wake_timeout_at=_utc_now())
 
     def on_wakeword_detected(self) -> dict[str, Any]:
@@ -589,8 +669,61 @@ class EmbryRuntime:
     def on_recording_start(self) -> dict[str, Any] | None:
         return self._advance_turn_event(
             "listener.audio_turn_started",
-            {"wake_authority": WAKE_AUTHORITY},
+            {"wake_authority": self._turn_authority()},
         )
+
+    def _turn_authority(self) -> str:
+        with self._turn_lock:
+            return (self._active_turn or {}).get("wake_authority", WAKE_AUTHORITY)
+
+    def arm_turn(self, turn_id: str | None = None, listen_seconds: float | None = None) -> dict[str, Any]:
+        """Start a turn without the wake word, on the caller's authority.
+
+        Never creates listener.wake_detected (only the native openWakeWord callback
+        may). Publishes listener.caller_armed with wake_authority=caller_arm, then
+        puts the recorder in the same state a wake detection would.
+        """
+        if self._recorder is None or not self.state.get("recorder_ready"):
+            raise RuntimeError("recorder_not_ready")
+        if turn_id is not None and (not isinstance(turn_id, str) or not turn_id.strip()):
+            raise ValueError("turn_id_invalid")
+        if listen_seconds is None:
+            listen = float(self.config.wake_timeout_seconds)
+        else:
+            if isinstance(listen_seconds, bool) or not isinstance(listen_seconds, (int, float)):
+                raise ValueError("listen_seconds_invalid")
+            listen = float(listen_seconds)
+            if not (0 < listen <= 120) or listen != listen:
+                raise ValueError("listen_seconds_invalid")
+        with self._turn_lock:
+            if self._active_turn is not None:
+                raise RuntimeError("turn_already_active")
+            armed = self._armed_turn
+            turn = turn_id or (armed["turn_id"] if armed else self.turn_id_factory())
+            event = self.publish_event(
+                "listener.caller_armed",
+                {
+                    "wake_authority": CALLER_ARM_AUTHORITY,
+                    "native_callback": False,
+                    "asr_text_used_for_wake": False,
+                    "listen_seconds": listen,
+                },
+                turn_id=turn,
+                causation_id=armed["last_event_id"] if armed else None,
+                producer="realtimestt.caller_arm",
+            )
+            self._armed_turn = None
+            self._active_turn = {
+                "turn_id": turn,
+                "wake_event": event,
+                "wake_event_id": event["event_id"],
+                "last_event_id": event["event_id"],
+                "wake_authority": CALLER_ARM_AUTHORITY,
+            }
+            self._recorder.wake_word_timeout = listen
+            self._recorder.wake_word_detect_time = time.time()
+            self._recorder.wakeword_detected = True
+        return event
 
     def on_partial_transcript(self, text: str) -> dict[str, Any] | None:
         normalized = str(text or "").strip()
@@ -649,6 +782,7 @@ class EmbryRuntime:
             flags=re.IGNORECASE,
         ).strip()
         if not normalized:
+            self._restore_wake_timeout()
             return None
         with self._turn_lock:
             if self._active_turn is None:
@@ -663,7 +797,9 @@ class EmbryRuntime:
                 {
                     "text": normalized,
                     "wake_event_id": self._active_turn["wake_event_id"],
-                    "wake_authority": WAKE_AUTHORITY,
+                    "wake_authority": self._active_turn.get(
+                        "wake_authority", WAKE_AUTHORITY
+                    ),
                     "asr_text_used_for_wake": False,
                 },
                 turn_id=self._active_turn["turn_id"],
@@ -682,6 +818,7 @@ class EmbryRuntime:
             )
             self._active_turn["last_event_id"] = receipt_event["event_id"]
             self._active_turn = None
+            self._restore_wake_timeout()
             self._set_state(
                 last_transcript=normalized,
                 completed_turn_count=int(self.state["completed_turn_count"]) + 1,
@@ -829,6 +966,31 @@ def health() -> dict[str, Any]:
         "ok": True,
         "alive": True,
     }
+
+
+@app.post("/turn/arm")
+def turn_arm(body: dict[str, Any] | None = None) -> JSONResponse:
+    """Caller-armed turn: no wake word, authority reported as caller_arm."""
+    if runtime is None:
+        return JSONResponse(status_code=503, content={"error": "runtime_unavailable"})
+    body = body or {}
+    try:
+        event = runtime.arm_turn(
+            turn_id=body.get("turn_id"),
+            listen_seconds=body.get("listen_seconds"),
+        )
+    except ValueError as exc:
+        return JSONResponse(status_code=422, content={"error": str(exc)})
+    except RuntimeError as exc:
+        status = 409 if str(exc) == "turn_already_active" else 503
+        return JSONResponse(status_code=status, content={"error": str(exc)})
+    return JSONResponse(
+        content={
+            "turn_id": event["turn_id"],
+            "event_id": event["event_id"],
+            "wake_authority": CALLER_ARM_AUTHORITY,
+        }
+    )
 
 
 @app.get("/readiness")
