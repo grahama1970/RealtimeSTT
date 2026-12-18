@@ -378,3 +378,53 @@ def test_arm_rejects_bad_input_before_any_state_change(tmp_path: Path) -> None:
     runtime.arm_turn(listen_seconds=4)
     assert runtime.accept_final_transcript("   ") is None
     assert recorders[0].wake_word_timeout == runtime.config.wake_timeout_seconds
+
+
+def test_final_transcript_carries_turn_wav_path_and_hash(tmp_path: Path) -> None:
+    import dataclasses
+    import wave
+    import numpy as np
+    runtime, _recorders, _delivered = start_valid_runtime(tmp_path)
+    audio_dir = tmp_path / "turn-audio"
+    runtime.config = dataclasses.replace(runtime.config, turn_audio_dir=audio_dir)
+    runtime.arm_turn(listen_seconds=9.0)
+    runtime.on_recording_start()
+    tone = (0.3 * np.sin(np.arange(16000) * 2 * np.pi * 440 / 16000)).astype(np.float32)
+    payload = runtime.accept_final_transcript("hello there", audio=tone)["payload"]
+    wav_path = Path(payload["audio_path"])
+    assert wav_path.parent == audio_dir and wav_path.exists()
+    assert payload["audio_sha256"] == hashlib.sha256(wav_path.read_bytes()).hexdigest()
+    with wave.open(str(wav_path)) as w:
+        assert (w.getframerate(), w.getnchannels(), w.getnframes()) == (16000, 1, 16000)
+    assert payload["audio_duration_ms"] == 1000.0
+
+
+def test_turn_wav_disabled_or_expired(tmp_path: Path) -> None:
+    import dataclasses
+    import os
+    import numpy as np
+    runtime, _r, _d = start_valid_runtime(tmp_path)
+    assert runtime._save_turn_wav("t0", np.ones(160, dtype=np.float32)) == {}  # no dir configured
+    audio_dir = tmp_path / "ta"
+    audio_dir.mkdir()
+    stale = audio_dir / "old.wav"
+    stale.write_bytes(b"x")
+    os.utime(stale, (time.time() - 90000, time.time() - 90000))
+    runtime.config = dataclasses.replace(runtime.config, turn_audio_dir=audio_dir)
+    assert runtime._save_turn_wav("t1", np.ones(160, dtype=np.float32))["audio_path"]
+    assert not stale.exists()  # older than 24 h is pruned
+
+
+def test_turn_wav_rejects_unsafe_turn_id_and_bad_audio_without_raising(tmp_path: Path) -> None:
+    import dataclasses
+    import numpy as np
+    runtime, _r, _d = start_valid_runtime(tmp_path)
+    audio_dir = tmp_path / "ta"
+    runtime.config = dataclasses.replace(runtime.config, turn_audio_dir=audio_dir)
+    good = np.ones(160, dtype=np.float32) * 0.1
+    assert runtime._save_turn_wav("../../escaped", good) == {}
+    assert not (tmp_path / "escaped.wav").exists()
+    assert runtime._save_turn_wav("t2", b"bytes") == {}
+    assert runtime._save_turn_wav("t3", np.ones((4, 4), dtype=np.float32)) == {}
+    assert runtime._save_turn_wav("t4", np.ones(160, dtype=np.int32)) == {}
+    assert runtime._save_turn_wav("t5", good)["audio_path"]

@@ -89,6 +89,8 @@ class RuntimeConfig:
     smart_turn_threshold: float = 0.85
     smart_turn_max_silence: float = 3.0
     smart_turn_min_silence: float = 0.4
+    turn_audio_dir: Path | None = None  # item 462: keep each turn's WAV so a speaker can be scored
+    turn_audio_retention_s: float = 86400.0
 
     @classmethod
     def from_env(cls) -> "RuntimeConfig":
@@ -156,6 +158,14 @@ class RuntimeConfig:
             ),
             smart_turn_max_silence=float(
                 os.environ.get("EMBRY_SMART_TURN_MAX_SILENCE", "3.0")
+            ),
+            turn_audio_dir=(
+                Path(os.environ["EMBRY_TURN_AUDIO_DIR"])
+                if os.environ.get("EMBRY_TURN_AUDIO_DIR")
+                else None
+            ),
+            turn_audio_retention_s=float(
+                os.environ.get("EMBRY_TURN_AUDIO_RETENTION_S", "86400")
             ),
             smart_turn_min_silence=float(
                 os.environ.get("EMBRY_SMART_TURN_MIN_SILENCE", "0.4")
@@ -474,7 +484,10 @@ class EmbryRuntime:
             while not self._stop_event.is_set():
                 text = self._recorder.text()
                 if text and str(text).strip():
-                    self.accept_final_transcript(str(text))
+                    audio = getattr(self._recorder, "audio", None)  # single slot: copy before the next turn
+                    self.accept_final_transcript(
+                        str(text), audio=None if audio is None else audio.copy()
+                    )
                 else:
                     time.sleep(0.02)
         except Exception as exc:
@@ -772,7 +785,49 @@ class EmbryRuntime:
                 "last_event_id": armed_event["event_id"],
             }
 
-    def accept_final_transcript(self, text: str) -> dict[str, Any] | None:
+    def _save_turn_wav(self, turn_id: str, audio: Any) -> dict[str, Any]:
+        """Write the turn's audio (16 kHz mono) and return path/hash fields; {} when disabled or empty."""
+        directory = self.config.turn_audio_dir
+        if directory is None or audio is None:
+            return {}
+        import wave
+
+        import numpy as np
+
+        try:  # audio is evidence, never a reason to lose the transcript: no exception may escape
+            samples = np.asarray(audio)
+            if samples.ndim != 1 or samples.size == 0 or samples.dtype.kind not in "fi":
+                raise ValueError(f"unsupported audio shape/dtype {samples.shape}/{samples.dtype}")
+            if samples.dtype == np.int16:
+                pass
+            elif samples.dtype.kind == "f":
+                samples = (np.clip(samples, -1.0, 1.0) * 32767.0).astype(np.int16)
+            else:
+                raise ValueError(f"unsupported integer audio dtype {samples.dtype}")
+            if not re.fullmatch(r"[A-Za-z0-9._-]{1,120}", turn_id) or ".." in turn_id:
+                raise ValueError("turn_id is not a safe file name")
+            directory.mkdir(parents=True, exist_ok=True)
+            now = time.time()
+            for old in directory.glob("*.wav"):  # retention: drop turn audio older than the window
+                if now - old.stat().st_mtime > self.config.turn_audio_retention_s:
+                    old.unlink(missing_ok=True)
+            path = directory / f"{turn_id}.wav"
+            with wave.open(str(path), "wb") as wav:
+                wav.setnchannels(1)
+                wav.setsampwidth(2)
+                wav.setframerate(16000)
+                wav.writeframes(samples.tobytes())
+            return {
+                "audio_path": str(path),
+                "audio_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "audio_sample_rate": 16000,
+                "audio_duration_ms": round(len(samples) / 16000 * 1000, 1),
+            }
+        except Exception as exc:
+            self._capture_background_error("turn_audio_save_failed", exc)
+            return {}
+
+    def accept_final_transcript(self, text: str, audio: Any = None) -> dict[str, Any] | None:
         """Publish a final transcript only after a native wake callback."""
         normalized = re.sub(
             r"^\s*hey[\s,]+(?:embry|embree)\b[\s,.:;!?-]*",
@@ -801,6 +856,7 @@ class EmbryRuntime:
                         "wake_authority", WAKE_AUTHORITY
                     ),
                     "asr_text_used_for_wake": False,
+                    **self._save_turn_wav(self._active_turn["turn_id"], audio),
                 },
                 turn_id=self._active_turn["turn_id"],
                 causation_id=self._active_turn["last_event_id"],
