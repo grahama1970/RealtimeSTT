@@ -428,3 +428,12 @@ def test_turn_wav_rejects_unsafe_turn_id_and_bad_audio_without_raising(tmp_path:
     assert runtime._save_turn_wav("t3", np.ones((4, 4), dtype=np.float32)) == {}
     assert runtime._save_turn_wav("t4", np.ones(160, dtype=np.int32)) == {}
     assert runtime._save_turn_wav("t5", good)["audio_path"]
+
+
+def test_final_transcription_uses_plain_model_not_batched_pipeline(tmp_path: Path) -> None:
+    # Replayed turn WAVs showed the batched pipeline (batch_size>0) dropping a turn's first sentence.
+    runtime, recorders, _ = start_valid_runtime(tmp_path)
+    try:
+        assert recorders[0].kwargs["batch_size"] == 0
+    finally:
+        runtime.shutdown()

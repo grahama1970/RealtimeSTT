@@ -290,6 +290,9 @@ class EmbryRuntime:
             "model": self.config.stt_model,
             "realtime_model_type": self.config.realtime_stt_model,
             "language": "en",
+            # batch_size>0 selects faster-whisper BatchedInferencePipeline, which dropped the first sentence of
+            # a two-sentence turn (replayed from saved turn WAVs 7 and 9); 0 uses the plain model.
+            "batch_size": 0,
             "device": self.config.stt_device,
             "compute_type": self.config.stt_compute_type,
             "enable_realtime_transcription": True,
