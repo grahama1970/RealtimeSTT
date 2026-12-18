@@ -196,6 +196,7 @@ class EmbryRuntime:
         self._state_lock = threading.RLock()
         self._event_lock = threading.Lock()
         self._turn_lock = threading.RLock()
+        self._source_frames: dict[str, int] = {}
         self._flush_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._turn_counter = 0
@@ -375,10 +376,7 @@ class EmbryRuntime:
         try:
             self._ingress = self.ingress_factory(
                 self.config.socket_path,
-                lambda pcm: self._recorder.feed_audio(
-                    pcm,
-                    original_sample_rate=16000,
-                ),
+                self._feed_pcm,
                 on_first_frame=self.on_first_pcm_frame,
             )
         except Exception as exc:
@@ -750,6 +748,21 @@ class EmbryRuntime:
             {"text": normalized},
         )
 
+    def _feed_pcm(self, pcm: bytes) -> None:
+        """Feed the recorder and count frames per source_node while a turn is active (header lags one frame)."""
+        self._recorder.feed_audio(pcm, original_sample_rate=16000)
+        if self._active_turn is not None:
+            node = (getattr(self._ingress, "last_header", None) or {}).get("source_node")
+            if isinstance(node, str) and node:
+                self._source_frames[node] = self._source_frames.get(node, 0) + 1
+
+    def _turn_sources(self) -> dict[str, Any]:
+        """Source nodes heard during the turn; sender = the digital:<name> feed with most frames, else None (mic)."""
+        frames, self._source_frames = self._source_frames, {}
+        digital = {k: v for k, v in frames.items() if k.startswith("digital:")}
+        sender = max(digital, key=digital.get).split(":", 1)[1] if digital else None
+        return {"source_nodes": frames, "sender": sender}
+
     def on_first_pcm_frame(self, header: dict[str, Any]) -> None:
         self._set_state(
             pcm_source_node=header.get("source_node"),
@@ -860,6 +873,7 @@ class EmbryRuntime:
                     ),
                     "asr_text_used_for_wake": False,
                     **self._save_turn_wav(self._active_turn["turn_id"], audio),
+                    **self._turn_sources(),
                 },
                 turn_id=self._active_turn["turn_id"],
                 causation_id=self._active_turn["last_event_id"],

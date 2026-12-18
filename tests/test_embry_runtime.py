@@ -437,3 +437,25 @@ def test_final_transcription_uses_plain_model_not_batched_pipeline(tmp_path: Pat
         assert recorders[0].kwargs["batch_size"] == 0
     finally:
         runtime.shutdown()
+
+
+def test_final_transcript_carries_digital_sender_and_source_counts(tmp_path: Path) -> None:
+    runtime, _recorders, delivered = start_valid_runtime(tmp_path)
+    try:
+        runtime.arm_turn()
+        pcm = b"\0" * 640
+        for node, count in (("mic0", 4), ("digital:alex", 7), ("mic0", 2)):
+            runtime._ingress.last_header = {"source_node": node}
+            for _ in range(count):
+                runtime._feed_pcm(pcm)
+        runtime.accept_final_transcript("hello there")
+        final = [e for e in delivered if e["type"] == "listener.final_transcript"][-1]["payload"]
+        assert final["sender"] == "alex" and final["source_nodes"] == {"mic0": 6, "digital:alex": 7}
+        runtime.arm_turn()
+        runtime._ingress.last_header = {"source_node": "mic0"}
+        runtime._feed_pcm(pcm)
+        runtime.accept_final_transcript("second turn")
+        second = [e for e in delivered if e["type"] == "listener.final_transcript"][-1]["payload"]
+        assert second["sender"] is None and second["source_nodes"] == {"mic0": 1}  # counters reset per turn
+    finally:
+        runtime.shutdown()
